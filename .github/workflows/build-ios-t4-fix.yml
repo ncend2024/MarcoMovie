@@ -1,0 +1,404 @@
+name: Build iOS IPA with T3/T4 Backend Play Fix
+
+# Manual build for a fork: applies the remote T4 play-resolution patch to
+# CmsClient.swift, then builds the iOS 14.0+ compatibility IPA exactly the
+# way the build-ios14 job in ios-verify.yml does (macos-15, Xcode 16).
+# The patch step fails before compiling if any anchor does not match once.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios-t4-fix:
+    name: Build iOS 14.0+ Compat IPA with T3/T4 backend play fix
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      MARCOMOVIE_IOS_MIN_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Apply T3/T4 backend play fix (ask the backend for the stream)
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          helpers = r'''        // MARK: - Remote T4 backend play resolution (type 3 / type 4 over HTTP)
+                  //
+                  // Self-hosted T4 backends are often published as type 3, so the script
+                  // branches below may see the site first and never ask the backend to
+                  // exchange its opaque episode id for a stream. A plain HTTP endpoint
+                  // gets that one ?play=&flag= request up front; a script-shaped API
+                  // (.js/.py/...) keeps its existing branch and only falls back here
+                  // when that branch produced nothing playable. One attempt at most,
+                  // and nothing about the backend address or extension is logged.
+                  let remoteT4ApiPath: String = {
+                      let trimmed = site.api.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                      let noFragment = trimmed.components(separatedBy: "#").first ?? trimmed
+                      return noFragment.components(separatedBy: "?").first ?? noFragment
+                  }()
+                  let remoteT4Eligible = site.isHttpApi && (site.type == 3 || site.type == 4)
+                  let remoteT4ScriptExtensions = [".js", ".mjs", ".py", ".jar", ".md5", ".dex", ".so"]
+                  let remoteT4LooksLikeBackendEndpoint = remoteT4Eligible
+                      && !remoteT4ScriptExtensions.contains(where: { remoteT4ApiPath.hasSuffix($0) })
+                  var didAttemptRemoteT4Play = false
+                  var didResolveViaRemoteT4 = false
+                  var deferredScriptPlaybackError: Error?
+
+                  func isPlayableStreamCandidate(_ raw: String) -> Bool {
+                      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                      if Self.isEmptyOrPlaceholderPlayUrl(trimmed) { return false }
+                      if Self.isMarcoNativeNetdiskUri(trimmed) { return true }
+                      let lower = trimmed.lowercased()
+                      if lower.hasPrefix("catpaw://") || lower.hasPrefix("file://") { return true }
+                      guard let parsed = URL(string: CmsParser.normalizeUrl(trimmed)),
+                            let scheme = parsed.scheme?.lowercased(),
+                            ["http", "https", "rtmp", "rtsp"].contains(scheme),
+                            let host = parsed.host, !host.isEmpty
+                      else { return false }
+                      return true
+                  }
+
+                  func absolutizeRemoteT4Url(_ raw: String) -> String {
+                      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                      guard !trimmed.isEmpty,
+                            let apiUrl = URL(string: CmsParser.normalizeUrl(site.api)),
+                            let apiScheme = apiUrl.scheme?.lowercased(),
+                            let apiHost = apiUrl.host, !apiHost.isEmpty
+                      else { return trimmed }
+                      var origin = apiScheme + "://" + apiHost
+                      if let port = apiUrl.port { origin += ":\(port)" }
+                      if trimmed.hasPrefix("//") {
+                          return apiScheme + ":" + trimmed
+                      }
+                      if trimmed.hasPrefix("/") {
+                          return origin + trimmed
+                      }
+                      if let parsed = URL(string: CmsParser.normalizeUrl(trimmed)),
+                         let scheme = parsed.scheme?.lowercased(), !scheme.isEmpty
+                      {
+                          // A backend that only knows itself as localhost hands back
+                          // loopback proxy URLs; the phone has to reach the same path
+                          // through the address it used for the API itself.
+                          if (scheme == "http" || scheme == "https"),
+                             let host = parsed.host?.lowercased(),
+                             ["127.0.0.1", "localhost", "::1"].contains(host),
+                             !["127.0.0.1", "localhost", "::1"].contains(apiHost.lowercased()),
+                             var comps = URLComponents(url: parsed, resolvingAgainstBaseURL: false)
+                          {
+                              comps.scheme = apiScheme
+                              comps.host = apiHost
+                              comps.port = apiUrl.port
+                              return comps.string ?? trimmed
+                          }
+                          return trimmed
+                      }
+                      // Bare relative path such as "proxy?do=..." or "api/proxy/...".
+                      if let resolved = URL(string: trimmed, relativeTo: apiUrl)?.absoluteURL {
+                          return resolved.absoluteString
+                      }
+                      return trimmed
+                  }
+
+                  func attemptRemoteT4Play() async -> Bool {
+                      guard remoteT4Eligible, !didAttemptRemoteT4Play, !originalUrlStr.isEmpty else { return false }
+                      didAttemptRemoteT4Play = true
+                      let raw: String
+                      do {
+                          raw = try await fetchT4Text(
+                              site: site,
+                              params: ["play": originalUrlStr, "flag": effectiveFlag]
+                          )
+                      } catch {
+                          return false
+                      }
+                      if Task.isCancelled { return false }
+
+                      var returnedUrl: String?
+                      var extraHeaders: [String: String] = [:]
+                      var returnedSubs: [[String: String]] = []
+                      var returnedFormat = ""
+                      var returnedNeedsParseOrSniff = false
+                      if let data = raw.data(using: .utf8),
+                         let topObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                      {
+                          var obj = topObj
+                          if Self.extractPlayUrl(from: obj) == nil {
+                              if let nested = (topObj["data"] ?? topObj["result"]) as? [String: Any] {
+                                  obj = nested
+                              }
+                          }
+                          returnedUrl = Self.extractPlayUrl(from: obj)
+                          returnedNeedsParseOrSniff = Self.indicatesParseOrJx(obj)
+                          extraHeaders = Self.extractHeaderMap(from: obj)
+                          if let rawSubs = obj["subs"] as? [[String: Any]] {
+                              returnedSubs = rawSubs.map { entry -> [String: String] in
+                                  var out: [String: String] = [:]
+                                  for (k, v) in entry where !(v is NSNull) {
+                                      out[k] = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+                                  }
+                                  for key in ["url", "src", "link"] {
+                                      if let subUrl = out[key], !subUrl.isEmpty {
+                                          out[key] = absolutizeRemoteT4Url(subUrl)
+                                      }
+                                  }
+                                  return out
+                              }
+                          }
+                          if let fmt = (obj["format"] ?? obj["mime"]) as? String {
+                              returnedFormat = fmt.trimmingCharacters(in: .whitespacesAndNewlines)
+                          }
+                      } else {
+                          let trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                          if !trimmedRaw.contains("<"), trimmedRaw.count < 4096 {
+                              returnedUrl = trimmedRaw
+                          }
+                      }
+
+                      guard let candidateRaw = returnedUrl, !candidateRaw.isEmpty else { return false }
+                      let candidate = absolutizeRemoteT4Url(candidateRaw)
+                      guard isPlayableStreamCandidate(candidate) else { return false }
+
+                      // Only commit headers/subtitles once the stream itself is usable,
+                      // so a failed attempt leaves the original path untouched.
+                      urlStr = candidate
+                      if returnedNeedsParseOrSniff { forceParseOrSniff = true }
+                      if !extraHeaders.isEmpty {
+                          mergedHeaders = LiveCatalogParser.mergeHeaders([mergedHeaders, extraHeaders])
+                      }
+                      absorbSpiderSubs(returnedSubs)
+                      if !returnedFormat.isEmpty { spiderContainerHint = returnedFormat }
+                      didResolveViaRemoteT4 = true
+                      return true
+                  }
+
+          '''
+          src_path = pathlib.Path('ios/Sources/MarcoIOSCore/Network/CmsClient.swift')
+          text = src_path.read_text()
+
+          def replace_once(text, old, new, label):
+              n = text.count(old)
+              if n != 1:
+                  raise SystemExit(f'ANCHOR FAIL [{label}]: matched {n} times, expected 1. Upstream may have changed; do not build this patch as-is.')
+              print(f'anchor ok: {label}')
+              return text.replace(old, new, 1)
+
+          # 1 helpers before native netdisk fast path
+          anchor1 = '''        // Fast-path: Marco-native netdisk URIs (mmwogg://, mmcloud://, mmquark://, mmali://, mmuc://, mmbaidu://, mmshare://, etc.)
+                  // must bypass third-party spider /play hosts and resolve directly via native netdisk clients.
+          '''
+          text = replace_once(text, anchor1, helpers + anchor1, 'insert remote T4 helpers')
+
+          # 2 pre-try backend endpoint, skip chain if resolved
+          anchor2 = '''        let lowerUrlStr = urlStr.lowercased()
+                  if lowerUrlStr.hasPrefix("mmappget://") || (site.isAppGetNativeSource && !episode.isDirectPlayable) {
+          '''
+          new2 = '''        if remoteT4LooksLikeBackendEndpoint && !episode.isDirectPlayable {
+                      _ = await attemptRemoteT4Play()
+                  }
+
+                  let lowerUrlStr = urlStr.lowercased()
+                  if didResolveViaRemoteT4 {
+                      // The backend already exchanged its episode id for a stream.
+                  } else if lowerUrlStr.hasPrefix("mmappget://") || (site.isAppGetNativeSource && !episode.isDirectPlayable) {
+          '''
+          text = replace_once(text, anchor2, new2, 'ask backend endpoint before script branches')
+
+          # 3 QuickJS throw deferral
+          anchor3 = '''                } else if let fallbackTarget = Self.resolveNetdiskFallbackTarget(
+                              returnedUrl: nil,
+                              originalUrl: originalUrlStr,
+                              episodeUrl: episode.url,
+                              lineName: lineName
+                          ) {
+                              return try await resolveViaNativeNetdisk(
+                                  rawUrl: fallbackTarget,
+                                  lineName: lineName,
+                                  episode: episode,
+                                  extraHeaders: mergedHeaders,
+                                  extraSubtitles: spiderSubtitles,
+                                          extraExternalSubtitles: spiderExternalSubtitles,
+                                  extraContainerHint: spiderContainerHint,
+                                  storage: storage,
+                                  headerProxy: headerProxy,
+                                  rangeProxy: rangeProxy
+                              )
+                          } else {
+                              throw error
+                          }
+                      }
+                  } else {
+                      var jarResolved: (url: String, headers: [String: String])?
+          '''
+          new3 = anchor3.replace('''                } else {
+                              throw error
+                          }''', '''                } else if remoteT4Eligible {
+                              // A type 3 HTTP backend can land in this script branch and
+                              // throw here; keep the real error, but let the backend
+                              // play request below have its one attempt first.
+                              deferredScriptPlaybackError = error
+                          } else {
+                              throw error
+                          }''')
+          text = replace_once(text, anchor3, new3, 'defer QuickJS error for HTTP backend')
+
+          # 4 post fallback before universal rewrite
+          anchor4 = '''        // Universally rewrite any `catpaw://`, relative CatPaw proxy path, or stale loopback URL
+          '''
+          new4 = '''        if remoteT4Eligible && !didResolveViaRemoteT4 {
+                      if urlStr.hasPrefix("/") {
+                          urlStr = absolutizeRemoteT4Url(urlStr)
+                      }
+                      if !isPlayableStreamCandidate(urlStr) {
+                          _ = await attemptRemoteT4Play()
+                      }
+                      if !isPlayableStreamCandidate(urlStr), let deferredScriptPlaybackError {
+                          throw deferredScriptPlaybackError
+                      }
+                  }
+
+          ''' + anchor4
+          text = replace_once(text, anchor4, new4, 'backend fallback after script branches')
+
+          src_path.write_text(text)
+          print('patched lines', len(text.splitlines()))
+          PY
+          git diff --stat
+      - name: Select newest installed Xcode 16 (supports real iOS 14.0 deployment target)
+        run: |
+          BEST_XCODE=""
+          for candidate in $(ls -d /Applications/Xcode_16*.app /Applications/Xcode.app 2>/dev/null | sort -V); do
+            if [ -x "$candidate/Contents/Developer/usr/bin/xcodebuild" ]; then
+              VER=$("$candidate/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | head -n 1 || true)
+              case "$VER" in
+                "Xcode 16"*) BEST_XCODE="$candidate" ;;
+              esac
+            fi
+          done
+          if [ -n "$BEST_XCODE" ]; then
+            echo "Selecting Xcode toolchain: $BEST_XCODE"
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Fetch verified iOS native runtime inputs (CPython + CatPaw + libmpv v0.6.0)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from scripts.ios_cpython.run_cpython_probe import URL, SHA256
+          from scripts.prepare_catpaw_runtime import ASSETS
+          for url, expected, folder in [(URL, SHA256, Path('tools/python-ios')), (*ASSETS['ios'], Path('tools/catpaw'))]:
+              parts = urlsplit(url).path.strip('/').split('/')
+              if urlsplit(url).hostname != 'github.com' or len(parts) != 6 or parts[2:4] != ['releases', 'download']:
+                  raise ValueError('Expected a pinned GitHub release asset')
+              folder.mkdir(parents=True, exist_ok=True)
+              target = folder / parts[-1]
+              if not target.exists():
+                  subprocess.run(['gh', 'release', 'download', parts[4], '--repo', '/'.join(parts[:2]),
+                                  '--pattern', parts[-1], '--dir', str(folder)], check=True, timeout=180)
+              if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+                  raise ValueError('Runtime asset SHA-256 mismatch')
+          PY
+          python3 ios/prepare_ios.py --fetch-mpv-dir ios/Stage/mpv-xcframeworks
+      - name: Identify iOS Python stage inputs and toolchain
+        id: ios-python-cache-key
+        run: |
+          python3 -m unittest scripts.test_ios_runtime_cache
+          python3 scripts/ios_runtime_cache.py key --target device --arch arm64 --github-output "$GITHUB_OUTPUT"
+      - name: Restore exact iOS Python stage
+        id: ios-python-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ios/Stage/python-runtime
+          key: ${{ steps.ios-python-cache-key.outputs.key }}
+      - name: Prepare verified iOS Python stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/ios_runtime_cache.py validate --stage-dir ios/Stage/python-runtime --target device --arch arm64
+          python3 scripts/prepare_ios_python_runtime.py prepare --stage-dir ios/Stage/python-runtime --frameworks ios/Stage/python-frameworks
+      - name: Save verified iOS Python stage
+        if: steps.ios-python-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ios/Stage/python-runtime
+          key: ${{ steps.ios-python-cache-key.outputs.key }}
+      - name: Stage CatPaw NodeMobile XCFramework & prepare native iOS 14.0 Xcode project
+        run: |
+          python3 scripts/prepare_catpaw_runtime.py --platform ios --destination ios/Stage/catpaw-frameworks
+          python3 ios/prepare_ios.py \
+            --min-ios 14.0 \
+            --sdk iphoneos \
+            --python-stage-dir ios/Stage/python-runtime \
+            --catpaw-frameworks-dir ios/Stage/catpaw-frameworks \
+            --mpv-xcframeworks-dir ios/Stage/mpv-xcframeworks
+      - name: Build native iOS 14.0+ Release .app, embed runtimes & pack verified IPA
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c "import json; print(json.load(open('ios/edition-versions.json'))['ios']['versionName'])")
+          BUILD_NUM=$(python3 -c "import json; print(json.load(open('ios/edition-versions.json'))['ios']['buildNumber'])")
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! xcodebuild \
+            -project ios/RunnerProject/MarcoMovieIOS.xcodeproj \
+            -scheme MarcoMovieIOS \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath ios/DerivedData \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build > ios/build-ios.log 2>&1; then
+            echo "=== xcodebuild Release (iOS 14) failed; last 200 lines of ios/build-ios.log ===" >&2
+            tail -n 200 ios/build-ios.log >&2
+            exit 1
+          fi
+          APP_PATH="ios/DerivedData/Build/Products/Release-iphoneos/MarcoMovieIOS.app"
+          python3 ios/prepare_ios.py \
+            --embed-runtimes \
+            --app "$APP_PATH" \
+            --sdk iphoneos \
+            --python-stage-dir ios/Stage/python-runtime \
+            --catpaw-frameworks-dir ios/Stage/catpaw-frameworks \
+            --mpv-xcframeworks-dir ios/Stage/mpv-xcframeworks
+          mkdir -p ios/dist
+          IPA_NAME="MarcoMovie-$VERSION-ios14-unsigned.ipa"
+          python3 ios/patch_ios_ipa.py "$APP_PATH" \
+            --min-ios 14.0 \
+            --expected-version "$VERSION" \
+            --expected-build "$BUILD_NUM" \
+            --ipa "ios/dist/$IPA_NAME"
+          (cd ios/dist && shasum -a 256 "$IPA_NAME" > "$IPA_NAME.sha256")
+          cat "ios/dist/$IPA_NAME.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MarcoMovie-iOS14-T4-Fix-IPA
+          path: |
+            ios/dist/*ios14*.ipa
+            ios/dist/*ios14*.sha256
+      - name: Retain iOS 14 build diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iOS14-build-diagnostics
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            ios/build-ios.log
+            ios/Stage/python-runtime/crypto-logs/*.log
+            ios/Stage/python-runtime/lxml-logs/*.log
+            ios/Stage/python-runtime/lxml-logs/*.json
